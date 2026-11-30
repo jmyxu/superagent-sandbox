@@ -54,6 +54,9 @@
 
 执行口径（与第 3/5 步引擎一致处沿用）：
   - t 日收盘后按因子排序产生目标组合 → t+1 日开盘价成交（无未来函数）；
+  - 数据终点恰为月末调仓日时（如每日刷新至当月最后交易日）：无 t+1
+    执行行，不执行交易，但仍按 t 日收盘因子排序输出最新一期目标清单
+    （下一交易日开盘前预览，t+1 开盘可成交性待开盘后判定）；
   - 买入佣金 --commission（默认万三）；卖出佣金 + 印花税 --stamp（默认
     万五）；未建模滑点；
   - 小数股全仓分配（学术口径，第 5 步 portfolio.py 同款理由：10 万元在
@@ -877,6 +880,24 @@ def select_top(values: np.ndarray, n: int, direction: int) -> list[int]:
     return order[:n].tolist()
 
 
+def factor_selection(close: np.ndarray, t: int, factor_name: str,
+                     args: argparse.Namespace) -> list[int]:
+    """t 日收盘因子排序 → Top-N 入选股票列下标（无未来函数）。
+
+    动量选最大、短期反转与低波动选最小（口径与 run_backtest 各因子一致）。
+    """
+    if factor_name == "momentum":
+        vals = factor_momentum(close, t, args.mom_lookback, args.mom_skip,
+                               args.min_bars)
+        return select_top(vals, args.top_n, direction=+1)
+    if factor_name == "reversal":
+        vals = factor_reversal(close, t, args.rev_lookback, args.rev_skip,
+                               args.min_bars)
+        return select_top(vals, args.top_n, direction=-1)
+    vals = factor_volatility(close, t, args.vol_window, args.min_bars)
+    return select_top(vals, args.top_n, direction=-1)
+
+
 def rebalance_dates(dates: pd.DatetimeIndex) -> pd.DatetimeIndex:
     """每月最后一个交易日（并集日历内）作为调仓日。"""
     s = dates.to_series()
@@ -942,24 +963,21 @@ def run_backtest(
         for t in reb_idx:
             k = t + 1  # 执行日在并集日历中的下一交易日
             if k >= n:
+                # 数据终点恰为月末调仓日（如每日刷新至当月最后交易日）：
+                # 无 t+1 执行行，不执行交易，但仍按 t 收盘因子排序输出
+                # 最新一期目标清单（下一交易日开盘前预览；t+1 开盘可成
+                # 交性待开盘后判定）。净值与历史持仓不因本预览变化。
+                latest = [{
+                    "股票代码": symbols[j],
+                    "股票名称": (names or {}).get(symbols[j], ""),
+                } for j in factor_selection(close_np, t, factor_name, args)]
                 break  # 月末是最后一天，无 t+1 可执行
             k_ev = k - eval_start
             # 上一次调仓以来、本次执行日之前的每日净值：按当前持仓收盘估值
             for kk_ev in range(next_fill, k_ev):
                 kk = eval_start + kk_ev
                 equity[kk_ev] = cash + float(np.nansum(shares * close_np[kk]))
-            if factor_name == "momentum":
-                vals = factor_momentum(close_np, t, args.mom_lookback,
-                                       args.mom_skip, args.min_bars)
-                selected = select_top(vals, args.top_n, direction=+1)
-            elif factor_name == "reversal":
-                vals = factor_reversal(close_np, t, args.rev_lookback,
-                                       args.rev_skip, args.min_bars)
-                selected = select_top(vals, args.top_n, direction=-1)
-            else:
-                vals = factor_volatility(close_np, t, args.vol_window,
-                                         args.min_bars)
-                selected = select_top(vals, args.top_n, direction=-1)
+            selected = factor_selection(close_np, t, factor_name, args)
             t_open = open_np[k]  # 原始开盘价：NaN=停牌/未上市，不可交易
             tradable = [j for j in selected
                         if not np.isnan(t_open[j]) and t_open[j] > 0]
@@ -1402,6 +1420,24 @@ def self_test() -> None:
     eq_rev = out_rev["results"]["reversal"]["equity"]
     assert eq_rev[1] == 10000.0 and eq_rev[2] == 10000.0, \
         f"执行日前的净值应为全现金 10000，实际 {eq_rev[1]}, {eq_rev[2]}"
+
+    # 6f) 数据终点恰为月末调仓日：无 t+1 执行行，不执行交易，但最新一期
+    #     清单仍按 t 收盘因子排序输出（下一交易日开盘前预览）——每日刷新
+    #     至当月最后交易日的例行场景
+    d3 = pd.DatetimeIndex(["2020-01-31", "2020-02-03", "2020-02-28"])
+    c3 = c2.loc[d3]
+    o3 = o2.loc[d3]
+    bench3 = pd.DataFrame({"date": d3, "close": [1.0, 1.0, 1.0]})
+    mini_end_mom = argparse.Namespace(
+        start="2020-01-31", end="2020-02-28", capital=10000.0,
+        commission=0.0, stamp=0.0, factors=["momentum"],
+        mom_lookback=2, mom_skip=0, vol_window=60, min_bars=2, top_n=1)
+    out_end = run_backtest(d3, c3, o3, ["s0", "s1"], mini_end_mom, bench3)
+    end_latest = out_end["results"]["momentum"]["latest"]
+    assert [row["股票代码"] for row in end_latest] == ["s1"], \
+        f"月末终点应预览输出 t 日因子排序 Top-1（s1），实际 {end_latest}"
+    assert out_end["results"]["momentum"]["equity"][-1] == 10000.0, \
+        "无 t+1 执行行时不得产生交易（期末净值应保持现金 10000）"
 
     print("[ok] self_test 通过：因子计算、无未来函数、停牌填充、月末识别、"
           "迷你回测、成本口径与停牌执行日断言全部成立")

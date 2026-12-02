@@ -54,9 +54,13 @@
 
 执行口径（与第 3/5 步引擎一致处沿用）：
   - t 日收盘后按因子排序产生目标组合 → t+1 日开盘价成交（无未来函数）；
-  - 数据终点恰为月末调仓日时（如每日刷新至当月最后交易日）：无 t+1
-    执行行，不执行交易，但仍按 t 日收盘因子排序输出最新一期目标清单
-    （下一交易日开盘前预览，t+1 开盘可成交性待开盘后判定）；
+  - 数据终点恰为**真实月末交易日**时（如每日刷新至当月最后交易日）：
+    无 t+1 执行行，不执行交易，但仍按 t 日收盘因子排序输出最新一期
+    目标清单（下一交易日开盘前预览，t+1 开盘可成交性待开盘后判定）；
+    月末与否按 A 股交易日历判定（新浪口径，缓存
+    data/screener/trade_calendar.csv；日历不可用时按"自然月最后一天"
+    降级并警告）。数据终点落在月中（如 12-01）时不触发预览，最新
+    一期保持上一期已执行清单（守护见 selftest 6f/6g）；
   - 买入佣金 --commission（默认万三）；卖出佣金 + 印花税 --stamp（默认
     万五）；未建模滑点；
   - 小数股全仓分配（学术口径，第 5 步 portfolio.py 同款理由：10 万元在
@@ -123,6 +127,7 @@ FACTOR_DIR = "data/screener"
 UNIVERSE_GLOB = "universe_*.csv"
 FETCH_STATE = "fetch_state.csv"
 FETCH_FAILURES = "fetch_failures.txt"
+TRADE_CALENDAR = "trade_calendar.csv"
 
 # akshare 中文列名（东财源），fetch_daily.py 同款落盘格式
 OUT_COLS = ["日期", "股票代码", "开盘", "收盘", "最高", "最低", "成交量",
@@ -904,6 +909,67 @@ def rebalance_dates(dates: pd.DatetimeIndex) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(s.groupby(dates.to_period("M")).max().sort_index())
 
 
+def _load_trade_calendar(end: str, offline: bool,
+                         retries: int) -> pd.DatetimeIndex | None:
+    """加载 A 股交易日历（新浪口径），缓存 data/screener/trade_calendar.csv。
+
+    缓存能覆盖到数据终点之后的交易日时直接复用；覆盖不足且非 offline
+    时经 akshare 重拉（日历延伸到当年年末，可判定数据终点是否为真实
+    月末交易日）；offline 且缓存不足、或拉取失败时返回 None（调用方
+    降级并按"自然月最后一天"判定，打印警告）。
+    """
+    fdir = Path(FACTOR_DIR)
+    fdir.mkdir(parents=True, exist_ok=True)
+    cache_path = fdir / TRADE_CALENDAR
+    end_ts = pd.Timestamp(end)
+
+    cached: pd.DatetimeIndex | None = None
+    if cache_path.exists():
+        try:
+            cal = pd.to_datetime(
+                pd.read_csv(cache_path)["trade_date"], errors="coerce")
+            cached = pd.DatetimeIndex(cal.dropna().sort_values())
+        except Exception:  # noqa: BLE001 缓存损坏视为不存在
+            cached = None
+    if cached is not None and len(cached) and cached.max() > end_ts:
+        return cached
+    if offline:
+        return None
+
+    import akshare as ak  # noqa: PLC0415 局部导入，仅该路径需要
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            raw = ak.tool_trade_date_hist_sina()
+            cal = pd.DatetimeIndex(
+                pd.to_datetime(raw["trade_date"]).sort_values())
+            cal = cal[cal >= pd.Timestamp(PANEL_START)]
+            pd.DataFrame({"trade_date": cal.strftime("%Y-%m-%d")}).to_csv(
+                cache_path, index=False, encoding="utf-8-sig")
+            return cal
+        except Exception as exc:  # noqa: BLE001 第三方接口，异常种类多
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2 * attempt)
+    print(f"[warn] 交易日历拉取失败（{last_err}），月末预览判定按"
+          f"\"自然月最后一天\"降级", file=sys.stderr)
+    return None
+
+
+def _is_month_end_trading_day(d: pd.Timestamp,
+                              calendar: pd.DatetimeIndex | None) -> bool:
+    """d 是否为真实月末交易日（该月最后一个交易日）。
+
+    有交易日历（覆盖到 d 之后）时按日历判定：下一交易日属于次月即为
+    月末交易日；日历缺失或未覆盖到 d 之后时降级为"自然月最后一天"。
+    """
+    if calendar is not None and len(calendar):
+        nxt = calendar[calendar > d]
+        if len(nxt):
+            return nxt[0].month != d.month
+    return d.day == d.days_in_month  # 自然月最后一天（降级判定）
+
+
 # ---------------------------------------------------------------------------
 # 月度 Top-N 回测
 # ---------------------------------------------------------------------------
@@ -916,6 +982,7 @@ def run_backtest(
     args: argparse.Namespace,
     benchmark: pd.DataFrame,
     names: dict[str, str] | None = None,
+    trade_calendar: pd.DatetimeIndex | None = None,
 ) -> dict:
     """月度因子排序 → Top-N 等权组合回测。
 
@@ -924,6 +991,9 @@ def run_backtest(
     - t+1 开盘价成交；目标股票无开盘价（停牌/未上市）则跳过，份额留
       现金；持仓中停牌的股票本次不卖（冻结）；
     - 每日净值 = 现金 + Σ 持仓 × 收盘价（停牌前向填充价）。
+    - trade_calendar 为 A 股交易日历（月末预览判定用，缺失时按自然月
+      最后一天降级）；数据终点恰为真实月末交易日时输出下一期目标清单
+      预览，数据终点落在月中时保持上一期已执行清单（selftest 6f/6g）。
     返回 dict：results{factor_name: {equity, turnover_annual, trade_days,
     holdings, n_holdings_mean}}，以及 ew_pool（等权池基准，月度再平衡）
     与 bench（沪深300）曲线，均截取回测评估段。
@@ -963,15 +1033,20 @@ def run_backtest(
         for t in reb_idx:
             k = t + 1  # 执行日在并集日历中的下一交易日
             if k >= n:
-                # 数据终点恰为月末调仓日（如每日刷新至当月最后交易日）：
-                # 无 t+1 执行行，不执行交易，但仍按 t 收盘因子排序输出
-                # 最新一期目标清单（下一交易日开盘前预览；t+1 开盘可成
-                # 交性待开盘后判定）。净值与历史持仓不因本预览变化。
-                latest = [{
-                    "股票代码": symbols[j],
-                    "股票名称": (names or {}).get(symbols[j], ""),
-                } for j in factor_selection(close_np, t, factor_name, args)]
-                break  # 月末是最后一天，无 t+1 可执行
+                # 数据终点无 t+1 执行行：仅当 t 为真实月末交易日（下一
+                # 交易日在次月）才输出月末调仓目标清单预览（下一交易日
+                # 开盘前预览；t+1 开盘可成交性待开盘后判定）。数据终点
+                # 落在月中（如刷新至 12-01，12-01 被 rebalance_dates 当作
+                # 12 月最后可用交易日）时不做伪预览：最新一期保持上一期
+                # 已执行清单，净值与历史持仓同样不变（selftest 6f/6g）。
+                if _is_month_end_trading_day(pd.Timestamp(dates[t]),
+                                             trade_calendar):
+                    latest = [{
+                        "股票代码": symbols[j],
+                        "股票名称": (names or {}).get(symbols[j], ""),
+                    } for j in factor_selection(close_np, t, factor_name,
+                                                args)]
+                break  # 数据终点无 t+1 可执行
             k_ev = k - eval_start
             # 上一次调仓以来、本次执行日之前的每日净值：按当前持仓收盘估值
             for kk_ev in range(next_fill, k_ev):
@@ -1421,23 +1496,59 @@ def self_test() -> None:
     assert eq_rev[1] == 10000.0 and eq_rev[2] == 10000.0, \
         f"执行日前的净值应为全现金 10000，实际 {eq_rev[1]}, {eq_rev[2]}"
 
-    # 6f) 数据终点恰为月末调仓日：无 t+1 执行行，不执行交易，但最新一期
-    #     清单仍按 t 收盘因子排序输出（下一交易日开盘前预览）——每日刷新
-    #     至当月最后交易日的例行场景
+    # 6f) 数据终点恰为真实月末调仓日：无 t+1 执行行，不执行交易，但最新
+    #     一期清单仍按 t 收盘因子排序输出（下一交易日开盘前预览）——每日
+    #     刷新至当月最后交易日的例行场景；月末与否经交易日历判定
+    #     （下一交易日 2020-03-02 属次月 → 2-28 为真实月末）
     d3 = pd.DatetimeIndex(["2020-01-31", "2020-02-03", "2020-02-28"])
     c3 = c2.loc[d3]
     o3 = o2.loc[d3]
     bench3 = pd.DataFrame({"date": d3, "close": [1.0, 1.0, 1.0]})
+    cal6f = pd.DatetimeIndex(["2020-01-31", "2020-02-03", "2020-02-28",
+                              "2020-03-02"])
     mini_end_mom = argparse.Namespace(
         start="2020-01-31", end="2020-02-28", capital=10000.0,
         commission=0.0, stamp=0.0, factors=["momentum"],
         mom_lookback=2, mom_skip=0, vol_window=60, min_bars=2, top_n=1)
-    out_end = run_backtest(d3, c3, o3, ["s0", "s1"], mini_end_mom, bench3)
+    out_end = run_backtest(d3, c3, o3, ["s0", "s1"], mini_end_mom, bench3,
+                           None, cal6f)
     end_latest = out_end["results"]["momentum"]["latest"]
     assert [row["股票代码"] for row in end_latest] == ["s1"], \
         f"月末终点应预览输出 t 日因子排序 Top-1（s1），实际 {end_latest}"
     assert out_end["results"]["momentum"]["equity"][-1] == 10000.0, \
         "无 t+1 执行行时不得产生交易（期末净值应保持现金 10000）"
+
+    # 6g) 数据终点落在月中（月末调仓已执行之后，如每日刷新至 12-01）：
+    #     不得把数据终点误当月末调仓日做伪预览——最新一期应保持上一期
+    #     已执行清单，净值与历史持仓按已执行交易接续（交易日历判定
+    #     下一交易日 2020-02-05 仍属 2 月 → 2-04 非月末）
+    d4 = pd.DatetimeIndex(["2020-01-30", "2020-01-31", "2020-02-03",
+                           "2020-02-04"])
+    c4 = pd.DataFrame({"s0": [10.0, 12.0, 11.0, 11.0],
+                       "s1": [20.0, 10.0, 30.0, 36.0]}, index=d4)
+    o4 = pd.DataFrame({"s0": [10.0, 12.0, 11.0, 10.0],
+                       "s1": [20.0, 10.0, 30.0, 15.0]}, index=d4)
+    bench4 = pd.DataFrame({"date": d4, "close": [1.0, 1.0, 1.0, 1.0]})
+    cal6g = pd.DatetimeIndex(["2020-01-30", "2020-01-31", "2020-02-03",
+                              "2020-02-04", "2020-02-05", "2020-02-28"])
+    mini_mid_mom = argparse.Namespace(
+        start="2020-01-30", end="2020-02-04", capital=10000.0,
+        commission=0.0, stamp=0.0, factors=["momentum"],
+        mom_lookback=1, mom_skip=0, vol_window=60, min_bars=1, top_n=1)
+    out_mid = run_backtest(d4, c4, o4, ["s0", "s1"], mini_mid_mom, bench4,
+                           None, cal6g)
+    # 1-31 调仓（t=1，mom: s0=12/10-1=+0.2 > s1=10/20-1=-0.5 → 选 s0）
+    # 于 2-03 开盘 11 元执行：净值 = 10000/11*11 = 10000；2-04 非月末
+    # 不应重排清单：latest 保持已执行清单 s0（若误触发预览会按 2-04
+    # 收盘因子重排成 s1，因为 s1 的 36/30-1=+0.2 > s0 的 11/11-1=0）
+    mid_latest = out_mid["results"]["momentum"]["latest"]
+    assert [row["股票代码"] for row in mid_latest] == ["s0"], \
+        f"月中终点不得伪预览重排（应保持已执行清单 s0），实际 {mid_latest}"
+    mid_hold = out_mid["results"]["momentum"]["holdings"]
+    assert list(mid_hold["date"]) == ["2020-01-31"], \
+        f"月中终点不得新增持仓行，实际 {list(mid_hold['date'])}"
+    assert abs(out_mid["results"]["momentum"]["equity"][-1] - 10000.0) \
+        < 0.01, "月中终点净值应保持已执行交易后的净值 10000"
 
     print("[ok] self_test 通过：因子计算、无未来函数、停牌填充、月末识别、"
           "迷你回测、成本口径与停牌执行日断言全部成立")
@@ -1665,7 +1776,14 @@ def main(argv: list[str] | None = None) -> int:
         bench, bench_source = _load_benchmark_cached(args, "data/daily")
         print(f"[ok] 沪深300基准: {bench_source}，{len(bench)} 行")
 
-        out = run_backtest(dates, close, open_, symbols, args, bench, names)
+        trade_calendar = _load_trade_calendar(args.end, args.offline,
+                                              args.retries)
+        if trade_calendar is None:
+            print("[warn] 交易日历不可用：数据终点是否为月末将按"
+                  "\"自然月最后一天\"降级判定", file=sys.stderr)
+
+        out = run_backtest(dates, close, open_, symbols, args, bench, names,
+                           trade_calendar)
         write_outputs(out, args)
         print(f"\n⚠ {DISCLAIMER}")
         return 0
